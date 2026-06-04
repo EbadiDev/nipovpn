@@ -7,6 +7,8 @@
 #include <sstream>
 #include <vector>
 
+#include <boost/asio/ssl/error.hpp>
+
 TCPClient::TCPClient(boost::asio::io_context &io_context,
                      const std::shared_ptr<Config> &config,
                      const std::shared_ptr<Log> &log)
@@ -335,7 +337,8 @@ void TCPClient::doReadAgent() {
                 log_->write("[" + to_string(uuid_) +
                                     "] [TCPClient doReadAgent] [aborted]",
                             Log::Level::DEBUG);
-            } else if (error == boost::asio::error::eof) {
+            } else if (error == boost::asio::error::eof ||
+                       error == boost::asio::ssl::error::stream_truncated) {
                 log_->write("[" + to_string(uuid_) +
                                     "] [TCPClient doReadAgent] [EOF] Connection closed by peer.",
                             Log::Level::TRACE);
@@ -392,7 +395,8 @@ void TCPClient::doReadServer() {
 
         cancelTimeout();
 
-        if (error == boost::asio::error::eof) {
+        if (error == boost::asio::error::eof ||
+            error == boost::asio::ssl::error::stream_truncated) {
             socketShutdown();
             return;
         } else if (error) {
@@ -441,11 +445,13 @@ void TCPClient::doReadServer() {
 void TCPClient::resetTimeout() {
     if (!config_->general().timeout) return;
 
-    timeout_.expires_after(std::chrono::seconds(config_->general().timeout));
-    timeout_.async_wait(
-            [self = shared_from_this()](const boost::system::error_code &error) {
-                self->onTimeout(error);
-            });
+    boost::asio::post(io_context_, [self = shared_from_this()]() {
+        self->timeout_.expires_after(std::chrono::seconds(self->config_->general().timeout));
+        self->timeout_.async_wait(
+                [self](const boost::system::error_code &error) {
+                    self->onTimeout(error);
+                });
+    });
 }
 
 void TCPClient::cancelTimeout() {
@@ -483,9 +489,6 @@ void TCPClient::socketShutdown() {
         ec.clear();
 
         if (lowest.is_open()) {
-            lowest.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
-            ec.clear();
-
             lowest.close(ec);
         }
     }
@@ -495,9 +498,6 @@ void TCPClient::socketShutdown() {
                     Log::Level::DEBUG);
 
         socket_.cancel(ec);
-        ec.clear();
-
-        socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
         ec.clear();
 
         socket_.close(ec);

@@ -15,6 +15,9 @@ TCPServer::TCPServer(boost::asio::io_context &io_context,
     startAccept();
 }
 
+#include <thread>
+#include <boost/asio/steady_timer.hpp>
+
 void TCPServer::startAccept() {
     auto client = TCPClient::create(io_context_, config_, log_);
     auto connection = TCPConnection::create(io_context_, config_, log_, client);
@@ -43,13 +46,24 @@ void TCPServer::handleAccept(TCPConnection::pointer connection,
                     connection->tlsSocket().lowest_layer() =
                             std::move(connection->socket());
 
-                    if (!connection->doHandshakeServer()) {
-                        log_->write("[TCPServer handleAccept] TLS server handshake failed",
-                                    Log::Level::ERROR);
-                        connection->socketShutdown();
-                        startAccept();
-                        return;
-                    }
+                    std::thread([this, connection]() {
+                        try {
+                            if (!connection->doHandshakeServer()) {
+                                log_->write("[TCPServer handleAccept] TLS server handshake failed",
+                                            Log::Level::ERROR);
+                                connection->socketShutdown();
+                                return;
+                            }
+                            connection->startServer();
+                        } catch (const std::exception &ex) {
+                            log_->write("[TCPServer handleAccept] Exception in handshake thread: " + std::string(ex.what()),
+                                        Log::Level::ERROR);
+                            connection->socketShutdown();
+                        }
+                    }).detach();
+                    
+                    startAccept();
+                    return;
                 }
 
                 connection->startServer();
@@ -59,6 +73,12 @@ void TCPServer::handleAccept(TCPConnection::pointer connection,
         } else {
             log_->write("[TCPServer handleAccept] Error: " + error.message(),
                         Log::Level::ERROR);
+            
+            auto timer = std::make_shared<boost::asio::steady_timer>(io_context_, std::chrono::milliseconds(100));
+            timer->async_wait([this, timer](const boost::system::error_code&) {
+                startAccept();
+            });
+            return;
         }
     } catch (const std::exception &ex) {
         log_->write("[TCPServer handleAccept] Exception: " + std::string(ex.what()),

@@ -6,6 +6,9 @@
 #include <cctype>
 #include <sstream>
 #include <vector>
+#include <thread>
+
+#include <boost/asio/ssl/error.hpp>
 
 TCPConnection::TCPConnection(boost::asio::io_context &io_context,
                              const std::shared_ptr<Config> &config,
@@ -166,86 +169,192 @@ void TCPConnection::doReadServer() {
 }
 
 void TCPConnection::handleReadAgent(const boost::system::error_code &error, size_t) {
-    try {
-        cancelTimeout();
+    if (error) {
+        socketShutdown();
+        return;
+    }
 
-        if (error) {
-            socketShutdown();
-            return;
-        }
+    std::thread([self = shared_from_this()]() {
+        try {
+            self->cancelTimeout();
 
-        boost::system::error_code errorIn;
+            boost::system::error_code errorIn;
 
-        std::string current = streambufToString(readBuffer_);
-        if (current.find("\r\n\r\n") == std::string::npos) {
-            boost::asio::read_until(socket_, readBuffer_, "\r\n\r\n", errorIn);
-        }
+            std::string current = streambufToString(self->readBuffer_);
+            if (current.find("\r\n\r\n") == std::string::npos) {
+                boost::asio::read_until(self->socket_, self->readBuffer_, "\r\n\r\n", errorIn);
+            }
 
-        if (errorIn && errorIn != boost::asio::error::eof) {
-            socketShutdown();
-            return;
-        }
+            if (errorIn && errorIn != boost::asio::error::eof) {
+                boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
+                return;
+            }
 
-        current = streambufToString(readBuffer_);
+            current = streambufToString(self->readBuffer_);
 
-        const std::string headers = HttpUtils::extractHeaders(current);
-        const std::string body = HttpUtils::extractBody(current);
+            const std::string headers = HttpUtils::extractHeaders(current);
+            const std::string body = HttpUtils::extractBody(current);
 
-        const bool isConnect =
-                headers.rfind("CONNECT ", 0) == 0 ||
-                headers.rfind("connect ", 0) == 0;
+            const bool isConnect =
+                    headers.rfind("CONNECT ", 0) == 0 ||
+                    headers.rfind("connect ", 0) == 0;
 
-        if (!isConnect) {
-            std::size_t contentLength = 0;
+            if (!isConnect) {
+                std::size_t contentLength = 0;
 
-            if (HttpUtils::parseContentLength(headers, contentLength) &&
-                body.size() < contentLength) {
-                boost::asio::read(socket_,
-                                  readBuffer_,
-                                  boost::asio::transfer_exactly(contentLength - body.size()),
-                                  errorIn);
+                if (HttpUtils::parseContentLength(headers, contentLength) &&
+                    body.size() < contentLength) {
+                    boost::asio::read(self->socket_,
+                                      self->readBuffer_,
+                                      boost::asio::transfer_exactly(contentLength - body.size()),
+                                      errorIn);
 
-                if (errorIn && errorIn != boost::asio::error::eof) {
-                    socketShutdown();
-                    return;
+                    if (errorIn && errorIn != boost::asio::error::eof) {
+                        boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
+                        return;
+                    }
                 }
             }
-        }
 
-        log_->write("[" + to_string(uuid_) + "] [TCPConnection handleReadAgent] [SRC " +
-                            socket_.remote_endpoint().address().to_string() + ":" +
-                            std::to_string(socket_.remote_endpoint().port()) + "] [Bytes " +
-                            std::to_string(readBuffer_.size()) + "] ",
+            self->log_->write("[" + to_string(self->uuid_) + "] [TCPConnection handleReadAgent] [SRC " +
+                                self->socket_.remote_endpoint().address().to_string() + ":" +
+                                std::to_string(self->socket_.remote_endpoint().port()) + "] [Bytes " +
+                                std::to_string(self->readBuffer_.size()) + "] ",
+                        Log::Level::DEBUG);
+
+            AgentHandler::pointer agentHandler_ = AgentHandler::create(
+                    self->readBuffer_,
+                    self->writeBuffer_,
+                    self->config_,
+                    self->log_,
+                    self->client_,
+                    self->socket_.remote_endpoint().address().to_string() + ":" +
+                            std::to_string(self->socket_.remote_endpoint().port()),
+                    self->uuid_);
+
+            agentHandler_->handle();
+
+            boost::asio::post(self->strand_, [self, agentHandler_]() {
+                self->end_ = agentHandler_->end_;
+                self->connect_ = agentHandler_->connect_;
+
+                if (self->writeBuffer_.size() == 0) {
+                    self->socketShutdown();
+                    return;
+                }
+
+                self->resetTimeout();
+
+                boost::asio::async_write(
+                        self->socket_,
+                        self->writeBuffer_.data(),
+                        boost::asio::bind_executor(
+                                self->strand_,
+                                [self](const boost::system::error_code &ec, std::size_t) {
+                                    self->cancelTimeout();
+
+                                    if (ec) {
+                                        self->socketShutdown();
+                                        return;
+                                    }
+
+                                    if (self->connect_) {
+                                        self->tunnelClosed_ = false;
+
+                                        if (self->config_->general().tunnelEnable) {
+                                            self->enableDirectTunnelMode();
+                                            self->relayClientToServer();
+                                            self->relayServerToClient();
+                                        } else {
+                                            if (!self->config_->general().connectionReuse) {
+                                                self->client_->socketShutdown();
+                                            }
+                                            self->startTunnelReadFromClient();
+                                            self->startTunnelPollServer();
+                                        }
+
+                                        return;
+                                    }
+                                    self->doReadAgent();
+                                }));
+            });
+        } catch (std::exception &error) {
+            self->log_->write("[" + to_string(self->uuid_) + "] [TCPConnection handleReadAgent] [catch read] " + error.what(),
+                        Log::Level::DEBUG);
+            boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
+        }
+    }).detach();
+}
+
+void TCPConnection::handleReadServer(const boost::system::error_code &error, size_t) {
+    if (error) {
+        socketShutdown();
+        return;
+    }
+
+    std::thread([self = shared_from_this()]() {
+        try {
+            self->cancelTimeout();
+
+            boost::system::error_code bodyError;
+            std::string remotePeer;
+
+            if (self->config_->general().tlsEnable) {
+                if (!HttpUtils::readRemainingHttpBody(*(self->tlsSocket_), self->readBuffer_, bodyError)) {
+                    boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
+                    return;
+                }
+
+                remotePeer =
+                        self->tlsSocket_->lowest_layer().remote_endpoint().address().to_string() +
+                        ":" +
+                        std::to_string(self->tlsSocket_->lowest_layer().remote_endpoint().port());
+            } else {
+                if (!HttpUtils::readRemainingHttpBody(self->socket_, self->readBuffer_, bodyError)) {
+                    boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
+                    return;
+                }
+
+                remotePeer =
+                        self->socket_.remote_endpoint().address().to_string() +
+                        ":" +
+                        std::to_string(self->socket_.remote_endpoint().port());
+            }
+
+            self->log_->write(
+                    "[" + to_string(self->uuid_) + "] [TCPConnection handleReadServer] [SRC " +
+                            remotePeer +
+                            "] [Bytes " +
+                            std::to_string(self->readBuffer_.size()) +
+                            "] ",
                     Log::Level::DEBUG);
 
-        AgentHandler::pointer agentHandler_ = AgentHandler::create(
-                readBuffer_,
-                writeBuffer_,
-                config_,
-                log_,
-                client_,
-                socket_.remote_endpoint().address().to_string() + ":" +
-                        std::to_string(socket_.remote_endpoint().port()),
-                uuid_);
+            ServerHandler::pointer serverHandler_ = ServerHandler::create(
+                    self->readBuffer_,
+                    self->writeBuffer_,
+                    self->config_,
+                    self->log_,
+                    self->client_,
+                    remotePeer,
+                    self->uuid_);
 
-        agentHandler_->handle();
+            serverHandler_->handle();
 
-        end_ = agentHandler_->end_;
-        connect_ = agentHandler_->connect_;
+            boost::asio::post(self->strand_, [self, serverHandler_]() {
+                self->end_ = serverHandler_->end_;
+                self->connect_ = serverHandler_->connect_;
 
-        if (writeBuffer_.size() == 0) {
-            socketShutdown();
-            return;
-        }
+                if (self->writeBuffer_.size() == 0) {
+                    self->socketShutdown();
+                    return;
+                }
 
-        resetTimeout();
+                self->resetTimeout();
 
-        boost::asio::async_write(
-                socket_,
-                writeBuffer_.data(),
-                boost::asio::bind_executor(
-                        strand_,
-                        [self = shared_from_this()](const boost::system::error_code &ec, std::size_t) {
+                auto writeHandler =
+                        [self](
+                                const boost::system::error_code &ec,
+                                std::size_t) {
                             self->cancelTimeout();
 
                             if (ec) {
@@ -253,140 +362,42 @@ void TCPConnection::handleReadAgent(const boost::system::error_code &error, size
                                 return;
                             }
 
-                            if (self->connect_) {
-                                self->tunnelClosed_ = false;
-
-                                if (self->config_->general().tunnelEnable) {
-                                    self->enableDirectTunnelMode();
-                                    self->relayClientToServer();
-                                    self->relayServerToClient();
-                                } else {
-                                    if (!self->config_->general().connectionReuse) {
-                                        self->client_->socketShutdown();
-                                    }
-                                    self->startTunnelReadFromClient();
-                                    self->startTunnelPollServer();
-                                }
-
+                            if (self->connect_ && self->config_->general().tunnelEnable) {
+                                self->enableDirectTunnelMode();
+                                self->relayAgentToTarget();
+                                self->relayTargetToAgent();
                                 return;
                             }
-                            self->doReadAgent();
-                        }));
-    } catch (std::exception &error) {
-        log_->write("[" + to_string(uuid_) + "] [TCPConnection handleReadAgent] [catch read] " + error.what(),
+
+                            if (self->config_->general().connectionReuse) {
+                                self->doReadServer();
+                            } else {
+                                self->socketShutdown();
+                            }
+                        };
+
+                if (self->config_->general().tlsEnable) {
+                    boost::asio::async_write(
+                            *(self->tlsSocket_),
+                            self->writeBuffer_.data(),
+                            boost::asio::bind_executor(self->strand_, writeHandler));
+                } else {
+                    boost::asio::async_write(
+                            self->socket_,
+                            self->writeBuffer_.data(),
+                            boost::asio::bind_executor(self->strand_, writeHandler));
+                }
+            });
+        } catch (std::exception &error) {
+            self->log_->write(
+                    "[" + to_string(self->uuid_) +
+                            "] [TCPConnection handleReadServer] [catch read] " +
+                            error.what(),
                     Log::Level::DEBUG);
-        socketShutdown();
-    }
-}
 
-void TCPConnection::handleReadServer(const boost::system::error_code &error, size_t) {
-    try {
-        cancelTimeout();
-
-        if (error) {
-            socketShutdown();
-            return;
+            boost::asio::post(self->strand_, [self]() { self->socketShutdown(); });
         }
-
-        boost::system::error_code bodyError;
-        std::string remotePeer;
-
-        if (config_->general().tlsEnable) {
-            if (!HttpUtils::readRemainingHttpBody(*tlsSocket_, readBuffer_, bodyError)) {
-                socketShutdown();
-                return;
-            }
-
-            remotePeer =
-                    tlsSocket_->lowest_layer().remote_endpoint().address().to_string() +
-                    ":" +
-                    std::to_string(tlsSocket_->lowest_layer().remote_endpoint().port());
-        } else {
-            if (!HttpUtils::readRemainingHttpBody(socket_, readBuffer_, bodyError)) {
-                socketShutdown();
-                return;
-            }
-
-            remotePeer =
-                    socket_.remote_endpoint().address().to_string() +
-                    ":" +
-                    std::to_string(socket_.remote_endpoint().port());
-        }
-
-        log_->write(
-                "[" + to_string(uuid_) + "] [TCPConnection handleReadServer] [SRC " +
-                        remotePeer +
-                        "] [Bytes " +
-                        std::to_string(readBuffer_.size()) +
-                        "] ",
-                Log::Level::DEBUG);
-
-        ServerHandler::pointer serverHandler_ = ServerHandler::create(
-                readBuffer_,
-                writeBuffer_,
-                config_,
-                log_,
-                client_,
-                remotePeer,
-                uuid_);
-
-        serverHandler_->handle();
-
-        end_ = serverHandler_->end_;
-        connect_ = serverHandler_->connect_;
-
-        if (writeBuffer_.size() == 0) {
-            socketShutdown();
-            return;
-        }
-
-        resetTimeout();
-
-        auto writeHandler =
-                [self = shared_from_this()](
-                        const boost::system::error_code &ec,
-                        std::size_t) {
-                    self->cancelTimeout();
-
-                    if (ec) {
-                        self->socketShutdown();
-                        return;
-                    }
-
-                    if (self->connect_ && self->config_->general().tunnelEnable) {
-                        self->enableDirectTunnelMode();
-                        self->relayAgentToTarget();
-                        self->relayTargetToAgent();
-                        return;
-                    }
-
-                    if (self->config_->general().connectionReuse) {
-                        self->doReadServer();
-                    } else {
-                        self->socketShutdown();
-                    }
-                };
-
-        if (config_->general().tlsEnable) {
-            boost::asio::async_write(
-                    *tlsSocket_,
-                    writeBuffer_.data(),
-                    boost::asio::bind_executor(strand_, writeHandler));
-        } else {
-            boost::asio::async_write(
-                    socket_,
-                    writeBuffer_.data(),
-                    boost::asio::bind_executor(strand_, writeHandler));
-        }
-    } catch (std::exception &error) {
-        log_->write(
-                "[" + to_string(uuid_) +
-                        "] [TCPConnection handleReadServer] [catch read] " +
-                        error.what(),
-                Log::Level::DEBUG);
-
-        socketShutdown();
-    }
+    }).detach();
 }
 
 std::string TCPConnection::makeRelayHostHeader() const {
@@ -558,16 +569,17 @@ void TCPConnection::resetTimeout() {
     if (!config_->general().timeout) return;
     if (closed_) return;
 
-    timeout_.cancel();
+    boost::asio::post(strand_, [self = shared_from_this()]() {
+        self->timeout_.cancel();
+        self->timeout_.expires_after(std::chrono::seconds(self->config_->general().timeout));
 
-    timeout_.expires_after(std::chrono::seconds(config_->general().timeout));
-
-    timeout_.async_wait(
-            boost::asio::bind_executor(
-                    strand_,
-                    [self = shared_from_this()](const boost::system::error_code &error) {
-                        self->onTimeout(error);
-                    }));
+        self->timeout_.async_wait(
+                boost::asio::bind_executor(
+                        self->strand_,
+                        [self](const boost::system::error_code &error) {
+                            self->onTimeout(error);
+                        }));
+    });
 }
 
 void TCPConnection::cancelTimeout() {
@@ -617,9 +629,6 @@ void TCPConnection::socketShutdown() {
             ignored.clear();
 
             if (lowest.is_open()) {
-                lowest.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
-                ignored.clear();
-
                 lowest.close(ignored);
                 ignored.clear();
             }
@@ -631,9 +640,6 @@ void TCPConnection::socketShutdown() {
                         Log::Level::DEBUG);
 
             socket_.cancel(ignored);
-            ignored.clear();
-
-            socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
             ignored.clear();
 
             socket_.close(ignored);
